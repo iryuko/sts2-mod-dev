@@ -128,11 +128,12 @@ internal sealed partial class JukeboxRunInjector : Node
 internal sealed partial class JukeboxOverlay : Control
 {
     private const string TrackDirectory = "res://audio/music/tracks";
+    private const string UserTrackDirectory = "user://Togawasakiko/music";
     private const string OffOptionLabel = "Off (null)";
     private const float ClosedWidth = 164.0f;
     private const float ClosedHeight = 52.0f;
     private const float ExpandedWidth = 344.0f;
-    private const float ExpandedHeight = 228.0f;
+    private const float ExpandedHeight = 312.0f;
     private const float RightMargin = 28.0f;
     private const float TopMargin = 220.0f;
 
@@ -167,7 +168,6 @@ internal sealed partial class JukeboxOverlay : Control
     private bool _expanded;
     private bool _built;
     private bool _loggedPlacement;
-    private bool _suppressVolumeSignal;
     private bool _suppressTrackSignal;
     private bool _suppressProgressSignal;
     private bool _playerFinishedConnected;
@@ -311,10 +311,21 @@ internal sealed partial class JukeboxOverlay : Control
         _trackSelector = new OptionButton
         {
             Name = "TrackSelector",
-            SizeFlagsHorizontal = SizeFlags.Fill
+            FitToLongestItem = false,
+            ClipText = true,
+            SizeFlagsHorizontal = SizeFlags.ExpandFill
         };
         _trackSelector.ItemSelected += OnTrackSelected;
         trackRow.AddChild(_trackSelector);
+
+        HBoxContainer libraryRow = new();
+        content.AddChild(libraryRow);
+        Button folder = new() { Name = "OpenMusicFolder", Text = UiText("打开音乐文件夹", "Open music folder") };
+        Button refresh = new() { Name = "RefreshTracks", Text = UiText("刷新", "Refresh") };
+        folder.Pressed += OpenMusicFolder;
+        refresh.Pressed += RefreshTrackList;
+        libraryRow.AddChild(folder);
+        libraryRow.AddChild(refresh);
 
         HBoxContainer progressRow = new();
         progressRow.AddThemeConstantOverride("separation", 8);
@@ -357,6 +368,8 @@ internal sealed partial class JukeboxOverlay : Control
             Name = "StatusLabel",
             Text = "No tracks detected.",
             AutowrapMode = TextServer.AutowrapMode.WordSmart,
+            MaxLinesVisible = 2,
+            TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis,
             HorizontalAlignment = HorizontalAlignment.Left
         };
         content.AddChild(_statusLabel);
@@ -365,6 +378,24 @@ internal sealed partial class JukeboxOverlay : Control
     private void ToggleExpanded()
     {
         SetExpanded(!_expanded);
+    }
+
+    private static string UiText(string chinese, string english) =>
+        TranslationServer.GetLocale().StartsWith("zh", StringComparison.OrdinalIgnoreCase) ? chinese : english;
+
+    private void OpenMusicFolder()
+    {
+        string path = ProjectSettings.GlobalizePath(UserTrackDirectory);
+        Error error = DirAccess.MakeDirRecursiveAbsolute(path);
+        if (error == Error.Ok)
+        {
+            error = OS.ShellShowInFileManager(path, openFolder: true);
+        }
+        if (error != Error.Ok)
+        {
+            SetStatus(UiText("无法打开音乐文件夹：", "Cannot open music folder: ") + path);
+            ModSupport.LogWarn($"Jukebox: could not open user music directory ({error}).");
+        }
     }
 
     private void SetExpanded(bool expanded)
@@ -386,7 +417,8 @@ internal sealed partial class JukeboxOverlay : Control
     private void RefreshTrackList()
     {
         _tracks.Clear();
-        _tracks.AddRange(LoadTracks());
+        _tracks.AddRange(LoadTracks(TrackDirectory, local: false));
+        _tracks.AddRange(LoadTracks(UserTrackDirectory, local: true));
 
         if (_trackSelector == null)
         {
@@ -410,12 +442,15 @@ internal sealed partial class JukeboxOverlay : Control
             {
                 selectedIndex = activeTrackIndex + 1;
             }
+            else
+            {
+                StopCustomTrackAndResumeRunMusic();
+            }
         }
 
         _trackSelector.Select(selectedIndex);
         _trackSelector.Disabled = _tracks.Count == 0;
         _suppressTrackSignal = false;
-        SetVolumeValue(100);
         SetVolumeEnabled(_tracks.Count > 0);
 
         if (selectedIndex > 0)
@@ -426,15 +461,15 @@ internal sealed partial class JukeboxOverlay : Control
         else
         {
             SetStatus(_tracks.Count == 0
-                ? "No runtime tracks in res://audio/music/tracks."
+                ? UiText("曲库为空", "Music library is empty.")
                 : "Select a track or turn BGM off.");
             SetProgressEnabled(false);
         }
     }
 
-    private IEnumerable<JukeboxTrackInfo> LoadTracks()
+    private static IEnumerable<JukeboxTrackInfo> LoadTracks(string directory, bool local)
     {
-        DirAccess? dir = DirAccess.Open(TrackDirectory);
+        using DirAccess? dir = DirAccess.Open(directory);
         if (dir == null)
         {
             yield break;
@@ -452,22 +487,21 @@ internal sealed partial class JukeboxOverlay : Control
                     break;
                 }
 
-                if (dir.CurrentIsDir() || fileName.StartsWith(".", StringComparison.Ordinal))
+                if (dir.CurrentIsDir() || fileName.StartsWith(".", StringComparison.Ordinal) || (local && dir.IsLink(fileName)))
                 {
                     continue;
                 }
 
                 string extension = Path.GetExtension(fileName);
-                if (!extension.Equals(".ogg", StringComparison.OrdinalIgnoreCase)
-                    && !extension.Equals(".wav", StringComparison.OrdinalIgnoreCase)
-                    && !extension.Equals(".mp3", StringComparison.OrdinalIgnoreCase))
+                if (!extension.Equals(".mp3", StringComparison.OrdinalIgnoreCase) &&
+                    (local || (!extension.Equals(".ogg", StringComparison.OrdinalIgnoreCase) &&
+                               !extension.Equals(".wav", StringComparison.OrdinalIgnoreCase))))
                 {
                     continue;
                 }
 
                 string id = Path.GetFileNameWithoutExtension(fileName);
-                string resourcePath = $"{TrackDirectory}/{fileName}";
-                discovered.Add(new JukeboxTrackInfo(id, ToDisplayName(id), resourcePath));
+                discovered.Add(new JukeboxTrackInfo(id, local ? id : ToDisplayName(id), $"{directory}/{fileName}"));
             }
         }
         finally
@@ -476,8 +510,9 @@ internal sealed partial class JukeboxOverlay : Control
         }
 
         foreach (JukeboxTrackInfo track in discovered
-                     .OrderBy(track => PreferredTrackOrder.GetValueOrDefault(track.Id, 1000))
-                     .ThenBy(track => track.DisplayName, StringComparer.OrdinalIgnoreCase))
+                     .OrderBy(track => local ? 0 : PreferredTrackOrder.GetValueOrDefault(track.Id, 1000))
+                     .ThenBy(track => track.DisplayName, StringComparer.OrdinalIgnoreCase)
+                     .ThenBy(track => track.Id, StringComparer.Ordinal))
         {
             yield return track;
         }
@@ -516,7 +551,9 @@ internal sealed partial class JukeboxOverlay : Control
         AudioStream? stream = LoadTrack(track.ResourcePath);
         if (stream == null)
         {
-            SetStatus($"Failed to load {track.ResourcePath}.");
+            int previous = _tracks.FindIndex(item => item.ResourcePath == _activeTrackPath);
+            _trackSelector?.Select(previous + 1);
+            SetStatus(UiText("无法播放：", "Cannot play: ") + track.DisplayName);
             return;
         }
 
@@ -544,7 +581,7 @@ internal sealed partial class JukeboxOverlay : Control
         SetVolumeEnabled(_tracks.Count > 0);
 
         SetStatus(_tracks.Count == 0
-            ? "No runtime tracks in res://audio/music/tracks."
+            ? UiText("曲库为空", "Music library is empty.")
             : "Run music restored.");
     }
 
@@ -664,7 +701,8 @@ internal sealed partial class JukeboxOverlay : Control
             resumePosition = _player.GetPlaybackPosition();
         }
 
-        if (forceReload)
+        // Keep the loaded local MP3 across rooms; only bundled assets need reloading.
+        if (forceReload && !IsUserTrack(_activeTrackPath))
         {
             _streamCache.Remove(_activeTrackPath);
             _player.Stop();
@@ -677,6 +715,7 @@ internal sealed partial class JukeboxOverlay : Control
             if (stream == null)
             {
                 ModSupport.LogWarn("Jukebox could not restore active track after room change: " + _activeTrackPath);
+                ResetToOffForCombat();
                 return;
             }
 
@@ -684,7 +723,7 @@ internal sealed partial class JukeboxOverlay : Control
         }
 
         _player.Bus = ResolveAudioBus();
-        if (forceReload || !_player.IsPlaying())
+        if ((forceReload && !IsUserTrack(_activeTrackPath)) || !_player.IsPlaying())
         {
             _player.Play();
             if (resumePosition > 0.0f && _player.Stream.GetLength() > resumePosition)
@@ -757,7 +796,8 @@ internal sealed partial class JukeboxOverlay : Control
 
     private Godot.Range CreateSlider(string name, double minValue, double maxValue, double initialValue, Action<double> valueChangedHandler)
     {
-        PackedScene? volumeSliderScene = ResourceLoader.Load<PackedScene>("res://scenes/ui/volume_slider.tscn");
+        const string scenePath = "res://scenes/ui/volume_slider.tscn";
+        PackedScene? volumeSliderScene = ResourceLoader.Exists(scenePath) ? ResourceLoader.Load<PackedScene>(scenePath) : null;
         Godot.Range? slider = volumeSliderScene?.Instantiate() as Godot.Range;
         if (slider == null)
         {
@@ -799,6 +839,12 @@ internal sealed partial class JukeboxOverlay : Control
 
     private AudioStream? LoadTrack(string resourcePath)
     {
+        if (IsUserTrack(resourcePath))
+        {
+            // Runtime files have no Godot import metadata; load the MP3 itself.
+            AudioStreamMP3? mp3 = Godot.FileAccess.FileExists(resourcePath) ? AudioStreamMP3.LoadFromFile(resourcePath) : null;
+            return mp3 != null && mp3.GetLength() > 0 ? mp3 : null;
+        }
         if (_streamCache.TryGetValue(resourcePath, out AudioStream? cached) && cached != null)
         {
             return cached;
@@ -816,6 +862,8 @@ internal sealed partial class JukeboxOverlay : Control
 
         return stream;
     }
+
+    private static bool IsUserTrack(string path) => path.StartsWith(UserTrackDirectory + "/", StringComparison.Ordinal);
 
     private void AttachFreshPlayer()
     {
@@ -860,7 +908,7 @@ internal sealed partial class JukeboxOverlay : Control
 
     private void UpdateProgressUi()
     {
-        if (_player?.Stream == null || _progressSlider == null || _statusLabel == null)
+        if (_player?.Stream == null || _progressSlider == null)
         {
             return;
         }
@@ -877,9 +925,6 @@ internal sealed partial class JukeboxOverlay : Control
             SetProgressValue(position / length * 100.0);
         }
 
-        string displayName = _tracks.FirstOrDefault(track => track.ResourcePath == _activeTrackPath)?.DisplayName
-            ?? Path.GetFileNameWithoutExtension(_activeTrackPath ?? "custom_track");
-        _statusLabel.Text = $"{displayName} playing.";
     }
 
     private void OnProgressChanged(double value)
@@ -915,11 +960,6 @@ internal sealed partial class JukeboxOverlay : Control
 
     private void OnVolumeChanged(double value)
     {
-        if (_suppressVolumeSignal)
-        {
-            return;
-        }
-
         ApplyVolumeSliderToPlayer();
     }
 
@@ -965,18 +1005,6 @@ internal sealed partial class JukeboxOverlay : Control
         _suppressProgressSignal = true;
         _progressSlider.Value = value;
         _suppressProgressSignal = false;
-    }
-
-    private void SetVolumeValue(double value)
-    {
-        if (_volumeSlider == null)
-        {
-            return;
-        }
-
-        _suppressVolumeSignal = true;
-        _volumeSlider.Value = value;
-        _suppressVolumeSignal = false;
     }
 
     private void SetStatus(string text)
