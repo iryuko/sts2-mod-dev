@@ -40,6 +40,7 @@ public partial class Runner : Node
             }
 
             await PianoAudioRegression.Run(this);
+            UserMp3Regression.Run(this);
             await JukeboxVolumeRegression.Run(this);
             GD.Print("RESULT native resource and event regression passed");
             GetTree().Quit(0);
